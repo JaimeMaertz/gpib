@@ -46,31 +46,39 @@ See [`examples/basic`](examples/basic) for a complete program, including how to 
 type Device struct { /* ... */ }
 
 func (d *Device) Open(name string, address uint16) error
+func (d *Device) OpenWithTimeout(name string, address uint16, timeout Timeout) error
 func (d *Device) Close() error
+func (d *Device) Clear() error
 func (d *Device) Write(command string) error
 func (d *Device) Read() (string, error)
 ```
 
-- **`Open`** opens the instrument at the given primary GPIB address. Board index, secondary address, timeout, EOI-on-write, and EOS are fixed at sane defaults (board 0, no secondary address, 10s timeout, EOI asserted, no EOS character) — see the `default*` constants in `gpib.go` if you need to change them for your setup.
+- **`Open`** opens the instrument at the given primary GPIB address. Board index, secondary address, EOI-on-write, and EOS are fixed (board 0, no secondary address, EOI asserted, no EOS character); the timeout is 10 s. If NI-488.2 isn't installed, `Open` returns an error.
+- **`OpenWithTimeout`** is `Open` with another timeout (`gpib.T1s` … `gpib.T1000s`, or `gpib.TNone`), for instruments whose replies can take longer than 10 s.
 - **`Write`** appends a trailing newline and sends the command.
-- **`Read`** reads a single response, up to 256 bytes, with surrounding whitespace trimmed. A longer response is truncated.
+- **`Read`** reads one complete reply, however long, until the instrument marks its end with EOI, and returns it with surrounding whitespace trimmed. Replies over `MaxReply` (16 MiB) return `ErrReplyTooLong`.
+- **`Clear`** sends a GPIB device clear. After a timeout or `ErrReplyTooLong`, part of a reply can still be waiting in the instrument; an IEEE 488.2 instrument would hand it out as the answer to your next query. `Clear` discards it.
 - **`Close`** takes the device offline. Safe to call even if `Open` never succeeded.
 
-All four methods return `nil` on success. On failure from `Write`, `Read`, or `Close`, the error is a `*gpib.StatusError` carrying the raw `ibsta` status word the driver returned — check it against the `Status*` constants (`StatusErr`, `StatusTimo`, `StatusEnd`, `StatusCmpl`) or the NI-488.2 Programmer's Reference Manual for the specific condition:
+All methods return `nil` on success. A failed driver call returns a `*gpib.StatusError` carrying the raw `ibsta` status word and the driver's `iberr` error code. Check `ibsta` against the `Status*` constants, and `iberr` against the NI-488.2 reference:
 
 ```go
 var statusErr *gpib.StatusError
 if errors.As(err, &statusErr) {
-    fmt.Printf("ibsta = 0x%04x\n", statusErr.Ibsta)
+    fmt.Printf("ibsta = 0x%04x, iberr = %d, timed out: %v\n", statusErr.Ibsta, statusErr.Iberr, statusErr.Timedout())
 }
 ```
 
 ## Known limitations
 
 - **Single device open per `Device`, one goroutine at a time.** `Device` is not safe for concurrent use.
-- **Fixed board/timeout/EOS settings.** `Open` doesn't expose board index, secondary address, timeout, EOT, or EOS as parameters — they're constants in `gpib.go`. Fine for a single-board, single-timeout setup; edit the constants (or send a PR to make them configurable) if you need otherwise.
-- **256-byte read buffer.** Responses longer than that are silently truncated rather than read in multiple passes.
-- **Hardware-verify before you trust it.** The error handling here was rewritten to check the driver's `ibsta` status word (the documented NI-488.2 failure signal) instead of the Windows syscall error the original version checked — but it hasn't been verified against real hardware. Test it against your instrument before relying on it.
+- **Fixed board/EOS settings.** Board index, secondary address, EOT and EOS are constants in `gpib.go`. Fine for a single-board setup; edit the constants if you need otherwise.
+- **Fixed in v0.1.1:**
+  - `Read` used to do a single 255-byte read. A longer reply came back cut short with no error, and its unread remainder became the answer to the next query.
+  - A missing NI-488.2 driver made `Open` panic instead of returning an error.
+  - Errors carried no `iberr`.
+  - Opening an open `Device` leaked its handle.
+- **Hardware-verify before you trust it.** The multi-call `Read`, `Clear` and the status functions are written from the NI-488.2 User Manual (370428N) and tested against a simulated driver, not yet against a real instrument.
 
 ## License
 
