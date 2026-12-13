@@ -13,11 +13,9 @@ import (
 // been read; END is reported when EOI is asserted): each call transfers up
 // to its count; the call that delivers the last byte (sent with EOI) sets
 // END; a call that stops on its count before the end sets only CMPL. That
-// END is also set when the count fills exactly on the EOI byte is the one
-// belief not yet seen on hardware. Bench: in NI Interactive Control,
-// ibwrt "*IDN?" then ibrd with the reply's exact length, expecting END in
-// ibsta; or on a 34401A, SAMP:COUN 4095 then READ? (65520 bytes, exactly
-// 16 chunks).
+// END is also set when the count fills exactly on the EOI byte: confirmed
+// on hardware on 2026-12-12, when a 34401A's READ? of 4095 readings
+// (65520 bytes, exactly 16 chunks) came back whole, as did 4094 and 4096.
 type fakeDevice struct {
 	reply []byte
 	calls int

@@ -78,7 +78,12 @@ if errors.As(err, &statusErr) {
   - A missing NI-488.2 driver made `Open` panic instead of returning an error.
   - Errors carried no `iberr`.
   - Opening an open `Device` leaked its handle.
-- **Lightly tested on hardware.** Earlier versions were used and tested lightly with real instruments. The v0.1.1 multi-call `Read`, `Clear` and status functions are written from the NI-488.2 User Manual (370428N) and tested against a simulated driver and the installed NI driver, not yet with an instrument attached. More bench testing is planned.
+- **Tested on hardware (2026-12-12)** with an HP 34401A, 6634A and 33120A:
+  - The v0.1.1 `Read` returned every 34401A reply size from 1 to 4096 readings whole, including 4095 (65,520 bytes, which ends exactly on a read-chunk boundary).
+  - After timeouts, `Clear` left the next query with its own answer.
+  - Errors carried the driver's `iberr`.
+  
+  Earlier versions were used lightly with real instruments.
 
 ## License
 
