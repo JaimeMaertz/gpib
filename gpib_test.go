@@ -1,5 +1,3 @@
-//go:build windows
-
 package gpib
 
 import (
@@ -79,6 +77,22 @@ func TestReadAllTimeoutIsError(t *testing.T) {
 	var se *StatusError
 	if !errors.As(err, &se) || !se.Timedout() || se.Iberr != 6 {
 		t.Fatalf("got %v, want a timeout StatusError with iberr 6", err)
+	}
+}
+
+// The error names the iberr code, so 0 doesn't read as "no error".
+func TestStatusErrorNamesCode(t *testing.T) {
+	for _, c := range []struct {
+		e    StatusError
+		want string
+	}{
+		{StatusError{Op: "ibrd", Ibsta: StatusErr | StatusTimo | StatusCmpl, Iberr: 6}, "iberr=6 (EABO I/O aborted) (timeout)"},
+		{StatusError{Op: "ibwrt", Ibsta: StatusErr, Iberr: 0}, "iberr=0 (EDVR system error)"},
+		{StatusError{Op: "ibwrt", Ibsta: StatusErr, Iberr: 99}, "iberr=99"},
+	} {
+		if got := c.e.Error(); !strings.HasSuffix(got, c.want) {
+			t.Errorf("%q, want suffix %q", got, c.want)
+		}
 	}
 }
 

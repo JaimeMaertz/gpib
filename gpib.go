@@ -1,15 +1,18 @@
-//go:build windows
-
-// Package gpib is a minimal wrapper around National Instruments' NI-488.2
-// driver (ni4882.dll) for talking to GPIB instruments.
+// Package gpib is a minimal wrapper around the GPIB driver library for
+// talking to GPIB instruments: National Instruments' NI-488.2 driver
+// (ni4882.dll) on Windows, and linux-gpib's libgpib (libgpib.so.0) on Linux.
 //
-// It calls into the DLL directly via syscall.LazyDLL, so it does not
-// require cgo or a C toolchain — building and cross-compiling work like
-// any other pure-Go package. It only builds on Windows, since ni4882.dll
-// and the NI-488.2 driver are Windows-only.
+// Both libraries offer the same "traditional" NI-488.2 API (ibdev, ibwrt,
+// ibrd, ibclr, ibonl, ThreadIbcnt, ThreadIberr) with the same status bits
+// and timeout codes, so this package behaves the same on both. The library
+// is loaded when the first Device is opened, without cgo: syscall.LazyDLL
+// on Windows, github.com/ebitengine/purego on Linux. Building and
+// cross-compiling need no C toolchain, and a program builds on any
+// platform; on one without a supported driver, Open returns an error.
 //
 // Call signatures, the T10s timeout value and the thread-specific status
-// functions follow the NI-488.2 User Manual (370428N).
+// functions follow the NI-488.2 User Manual (370428N); linux-gpib's
+// gpib/ib.h and gpib/gpib.h declare the same functions and values.
 //
 // A Device is not safe for concurrent use. Serialize calls to a given
 // Device, or add your own locking around it.
@@ -20,25 +23,6 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
-	"syscall"
-	"unsafe"
-)
-
-var (
-	dll = syscall.NewLazyDLL("ni4882.dll")
-
-	procIbdev = dll.NewProc("ibdev") // open a device
-	procIbclr = dll.NewProc("ibclr") // device clear
-	procIbwrt = dll.NewProc("ibwrt") // write to a device
-	procIbrd  = dll.NewProc("ibrd")  // read from a device
-	procIbonl = dll.NewProc("ibonl") // take a device on/offline
-
-	// Thread-specific status functions: the byte count and error code of
-	// the last call made on the calling OS thread.
-	procThreadIbcnt = dll.NewProc("ThreadIbcnt")
-	procThreadIberr = dll.NewProc("ThreadIberr")
-
-	allProcs = []*syscall.LazyProc{procIbdev, procIbclr, procIbwrt, procIbrd, procIbonl, procThreadIbcnt, procThreadIberr}
 )
 
 // Status bits from the ibsta word the driver returns from ibwrt, ibrd,
@@ -52,8 +36,8 @@ const (
 )
 
 // Timeout is an NI-488.2 timeout code, as passed to ibdev. The values are
-// those of ni4882.h (TNONE = 0 ... T1000s = 17); the NI-488.2 User Manual
-// states only T10s = 13.
+// those of ni4882.h and of linux-gpib's gpib_user.h (TNONE = 0 ... T1000s =
+// 17); the NI-488.2 User Manual states only T10s = 13.
 type Timeout int
 
 const (
@@ -78,9 +62,10 @@ const (
 )
 
 // Fixed ibdev parameters used by Open for every device. board selects the
-// GPIB interface card (0 is the first/only board on most setups); sad, eot,
-// and eos are the secondary address, EOI-on-write, and end-of-string
-// settings (no EOS character, so reads end on EOI).
+// GPIB interface (0 is the first/only board on most setups: on Linux,
+// /dev/gpib0 as set up by gpib_config); sad, eot, and eos are the secondary
+// address, EOI-on-write, and end-of-string settings (no EOS character, so
+// reads end on EOI).
 const (
 	defaultBoard   = 0
 	defaultSad     = 0
@@ -104,19 +89,19 @@ const MaxReply = 16 << 20
 // the reply is still in the device; call Clear before the next query.
 var ErrReplyTooLong = errors.New("gpib: reply longer than MaxReply")
 
-// Device represents one instrument opened over GPIB via the NI-488.2
-// driver. The zero value is not usable; call Open to obtain a ready Device.
+// Device represents one instrument opened through the GPIB driver. The
+// zero value is not usable; call Open to obtain a ready Device.
 type Device struct {
 	address uint16
 	name    string
-	handle  uintptr
+	handle  int // the ibdev unit descriptor
 	open    bool
 }
 
-// StatusError reports a failed NI-488.2 call. Ibsta is the raw status word
+// StatusError reports a failed driver call. Ibsta is the raw status word
 // the driver returned; compare it against the Status* constants. Iberr is
 // the driver's error code for the call (meaningful only because ERR is set);
-// see the NI-488.2 reference for its values.
+// see the NI-488.2 or linux-gpib reference for its values.
 type StatusError struct {
 	Op    string
 	Ibsta uint32
@@ -124,45 +109,52 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string {
-	s := fmt.Sprintf("gpib: %s failed: ibsta=0x%04x iberr=%d", e.Op, e.Ibsta, e.Iberr)
+	s := fmt.Sprintf("gpib: %s failed: ibsta=0x%04x iberr=%s", e.Op, e.Ibsta, iberrString(e.Iberr))
 	if e.Ibsta&StatusTimo != 0 {
 		s += " (timeout)"
 	}
 	return s
 }
 
+// iberrNames are the driver error codes, from ni4882.h and linux-gpib's
+// gpib_user.h: 0–16 and 20 are the same in both, 17 is linux-gpib's own,
+// 21–28 NI's own.
+var iberrNames = map[uint32]string{
+	0: "EDVR system error", 1: "ECIC not controller-in-charge", 2: "ENOL no listeners",
+	3: "EADR not addressed", 4: "EARG invalid argument", 5: "ESAC not system controller",
+	6: "EABO I/O aborted", 7: "ENEB no such board", 8: "EDMA DMA error",
+	10: "EOIP I/O in progress", 11: "ECAP not capable", 12: "EFSO file system error",
+	14: "EBUS bus error", 15: "ESTB serial poll byte lost", 16: "ESRQ SRQ stuck",
+	17: "ECNF configuration file error", 20: "ETAB table overflow",
+	21: "ELCK locked", 22: "EARM notify rearm failed", 23: "EHDL invalid handle",
+	26: "EWIP wait in progress", 27: "ERST reset", 28: "EPWR power lost",
+}
+
+// iberrString renders an iberr code with its name: "0 (EDVR system error)".
+func iberrString(code uint32) string {
+	if n, ok := iberrNames[code]; ok {
+		return fmt.Sprintf("%d (%s)", code, n)
+	}
+	return fmt.Sprint(code)
+}
+
 // Timedout reports whether the failed call timed out.
 func (e *StatusError) Timedout() bool { return e.Ibsta&StatusTimo != 0 }
 
-// call runs one NI-488.2 function and reads ThreadIbcnt and ThreadIberr on
-// the same OS thread. The status functions are per thread, and a goroutine
-// can move between threads, so the three calls are pinned together.
-func call(p *syscall.LazyProc, args ...uintptr) (ibsta, ibcnt, iberr uint32) {
+// call runs one driver function (it returns ibsta) and reads ThreadIbcnt
+// and ThreadIberr on the same OS thread. The status functions are per
+// thread in both NI-488.2 and linux-gpib, and a goroutine can move between
+// threads, so the three calls are pinned together.
+func call(f func() uint32) (ibsta, ibcnt, iberr uint32) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	r, _, _ := p.Call(args...)
-	c, _, _ := procThreadIbcnt.Call()
-	e, _, _ := procThreadIberr.Call()
-	return uint32(r), uint32(c), uint32(e)
+	ibsta = f()
+	return ibsta, threadIbcnt(), threadIberr()
 }
 
 func statusError(op string, ibsta, iberr uint32) error {
 	if ibsta&StatusErr != 0 {
 		return &StatusError{Op: op, Ibsta: ibsta, Iberr: iberr}
-	}
-	return nil
-}
-
-// loadDriver loads ni4882.dll and finds every function this package uses,
-// so a missing driver is an error from Open rather than a panic later.
-func loadDriver() error {
-	if err := dll.Load(); err != nil {
-		return fmt.Errorf("gpib: loading the NI-488.2 driver: %w", err)
-	}
-	for _, p := range allProcs {
-		if err := p.Find(); err != nil {
-			return fmt.Errorf("gpib: NI-488.2 driver: %w", err)
-		}
 	}
 	return nil
 }
@@ -190,17 +182,16 @@ func (d *Device) OpenWithTimeout(name string, address uint16, timeout Timeout) e
 	if err := loadDriver(); err != nil {
 		return err
 	}
-	handle, _, _ := procIbdev.Call(
-		uintptr(defaultBoard),
-		uintptr(address),
-		uintptr(defaultSad),
-		uintptr(timeout),
-		uintptr(defaultEOT),
-		uintptr(defaultEOS),
-	)
-
-	if int32(handle) < 0 {
-		return fmt.Errorf("gpib: ibdev failed to open device %q at address %d", name, address)
+	var handle int
+	var iberr uint32
+	func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		handle = ibdev(defaultBoard, int(address), defaultSad, int(timeout), defaultEOT, defaultEOS)
+		iberr = threadIberr()
+	}()
+	if handle < 0 {
+		return fmt.Errorf("gpib: ibdev failed to open device %q at address %d (iberr=%s; is board %d configured?)", name, address, iberrString(iberr), defaultBoard)
 	}
 
 	d.name = name
@@ -216,7 +207,7 @@ func (d *Device) Close() error {
 	if !d.open {
 		return nil
 	}
-	ibsta, _, iberr := call(procIbonl, d.handle, 0)
+	ibsta, _, iberr := call(func() uint32 { return ibonl(d.handle, 0) })
 	d.open = false
 	return statusError("ibonl", ibsta, iberr)
 }
@@ -229,7 +220,7 @@ func (d *Device) Clear() error {
 	if !d.open {
 		return fmt.Errorf("gpib: device not open")
 	}
-	ibsta, _, iberr := call(procIbclr, d.handle)
+	ibsta, _, iberr := call(func() uint32 { return ibclr(d.handle) })
 	return statusError("ibclr", ibsta, iberr)
 }
 
@@ -240,13 +231,7 @@ func (d *Device) Write(command string) error {
 		return fmt.Errorf("gpib: device not open")
 	}
 	cmd := []byte(command + "\n")
-
-	ibsta, _, iberr := call(procIbwrt,
-		d.handle,
-		uintptr(unsafe.Pointer(&cmd[0])),
-		uintptr(len(cmd)),
-	)
-
+	ibsta, _, iberr := call(func() uint32 { return ibwrt(d.handle, cmd) })
 	return statusError("ibwrt", ibsta, iberr)
 }
 
@@ -260,7 +245,7 @@ func (d *Device) Read() (string, error) {
 		return "", fmt.Errorf("gpib: device not open")
 	}
 	b, err := readAll(func(buf []byte) (uint32, uint32, uint32) {
-		return call(procIbrd, d.handle, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		return call(func() uint32 { return ibrd(d.handle, buf) })
 	})
 	if err != nil {
 		return "", err
