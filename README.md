@@ -78,7 +78,7 @@ if errors.As(err, &statusErr) {
   - A missing NI-488.2 driver made `Open` panic instead of returning an error.
   - Errors carried no `iberr`.
   - Opening an open `Device` leaked its handle.
-- **Hardware-verify before you trust it.** The multi-call `Read`, `Clear` and the status functions are written from the NI-488.2 User Manual (370428N) and tested against a simulated driver, not yet against a real instrument.
+- **Lightly tested on hardware.** Earlier versions were used and tested lightly with real instruments. The v0.1.1 multi-call `Read`, `Clear` and status functions are written from the NI-488.2 User Manual (370428N) and tested against a simulated driver and the installed NI driver, not yet with an instrument attached. More bench testing is planned.
 
 ## License
 
